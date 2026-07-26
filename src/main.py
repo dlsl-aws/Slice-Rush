@@ -2,7 +2,9 @@
 no detection or game-rule logic itself.
 
 Run: python -m src.main
-Volunteer keys: SPACE start · R abort to idle · F1 debug overlay · ESC quit.
+Volunteer keys: SPACE start · ESC pause/resume (in-game) · R abort to idle ·
+F1 debug overlay. The game only exits via EXIT on the main menu (or closing
+the window) — ESC never quits.
 """
 from __future__ import annotations
 
@@ -591,7 +593,7 @@ def run(config: AppConfig) -> None:
             log.info("settings saved: %s", list(updates.keys()))
 
     log.info(
-        "game running — %s window is up (attract screen). SPACE starts, ESC quits, F1 debug.",
+        "game running — %s window is up (attract screen). SPACE starts, ESC pauses, F1 debug.",
         "fullscreen" if config.display.fullscreen else "windowed",
     )
     clock = pygame.time.Clock()
@@ -780,10 +782,53 @@ def run(config: AppConfig) -> None:
                         state.exit_settings_to_idle()
                         settings_cursor = 0
 
+                # ---- Pause menu ----
+                elif state.phase is GamePhase.PAUSED:
+                    if event.key == pygame.K_UP:
+                        state.pause_cursor = (state.pause_cursor - 1) % len(PAUSE_MENU_ITEMS)
+                    elif event.key == pygame.K_DOWN:
+                        state.pause_cursor = (state.pause_cursor + 1) % len(PAUSE_MENU_ITEMS)
+                    elif event.key == pygame.K_ESCAPE:
+                        state.resume()
+                        last_spawn_time = now
+                        last_tip_detection_time = now
+                    elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                        if state.pause_cursor == PAUSE_RESUME:
+                            state.resume()
+                            # Re-anchor the wall-clock timers so we don't burst-
+                            # spawn or trip the idle timeout for time spent paused.
+                            last_spawn_time = now
+                            last_tip_detection_time = now
+                        elif state.pause_cursor == PAUSE_RESTART:
+                            # Abandon this run and start a fresh one from round 1.
+                            # The abandoned score is never written, same as R.
+                            state.start_new_game()
+                            entities.clear()
+                            trail.clear()
+                            effects.clear()
+                            session_written = False
+                            name_buffer = ""
+                            last_spawn_time = now
+                            last_tip_detection_time = now
+                            last_countdown_int = -1
+                        else:                                # Quit to Menu
+                            state.abort_to_idle()
+                            entities.clear()
+                            trail.clear()
+
                 # ---- In-game ----
                 else:
                     if event.key == pygame.K_ESCAPE:
-                        running = False
+                        # ESC pauses an active run. In the terminal phases there
+                        # is nothing to pause, so it skips ahead to the menu —
+                        # banking the score first, exactly as the timeout would.
+                        if state.phase in PAUSABLE_PHASES:
+                            state.pause()
+                        elif state.phase is GamePhase.SCORE_SUBMIT:
+                            write_session(name_buffer)
+                        elif state.phase is GamePhase.GAME_OVER:
+                            state.phase = GamePhase.SCORE_SUBMIT
+                            state.submit_timer = config.game.timers.score_submit_timeout_seconds
                     elif event.key == pygame.K_r:
                         state.abort_to_idle()
                         entities.clear()
@@ -908,12 +953,15 @@ def run(config: AppConfig) -> None:
         elif state.phase is GamePhase.SETTINGS_MENU:
             pass  # no spawning during settings
 
-        spawner.update(entities, dt)
-        for e in entities:
-            if e.missed and state.phase in (GamePhase.PLAYING, GamePhase.ROUND_TRANSITION):
-                state.register_miss()
-        entities = [e for e in entities if not e.missed and not spawner.is_off_screen(e)]
-        effects.update(dt)
+        # Freeze the world while paused — entities keep their positions and
+        # effects hold, so resuming continues exactly where it stopped.
+        if state.phase is not GamePhase.PAUSED:
+            spawner.update(entities, dt)
+            for e in entities:
+                if e.missed and state.phase in (GamePhase.PLAYING, GamePhase.ROUND_TRANSITION):
+                    state.register_miss()
+            entities = [e for e in entities if not e.missed and not spawner.is_off_screen(e)]
+            effects.update(dt)
 
         # idle timeout: unattended COUNTDOWN/PLAYING with no tip detections
         if state.phase in (GamePhase.COUNTDOWN, GamePhase.PLAYING):

@@ -892,7 +892,10 @@ def run(config: AppConfig) -> None:
                                 effects.spawn_fruit_slice(e, state.combo)
                                 audio.play("slice")
                                 if heart_restored:
-                                    effects.spawn_heart_restore(e.x, e.y - 40)
+                                    # FallingEntity carries `position`, not x/y.
+                                    effects.spawn_heart_restore(
+                                        float(e.position[0]), float(e.position[1]) - 40
+                                    )
                             else:
                                 state.register_bad_hit()
                                 effects.spawn_bad_hit(e)

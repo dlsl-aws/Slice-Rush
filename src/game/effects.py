@@ -79,6 +79,15 @@ class EffectsSystem:
     def set_screen_height(self, height: int) -> None:
         self._screen_height = height
 
+    def clear(self) -> None:
+        """Drop every in-flight effect. Called when a run is restarted so the
+        previous run's halves, juice and shake don't bleed into the new one."""
+        self.halves.clear()
+        self.particles.clear()
+        self.popups.clear()
+        self._shake_time_left = 0.0
+        self._red_flash_time_left = 0.0
+
     # ------------------------------------------------------------------ spawns
 
     def spawn_fruit_slice(self, entity: FallingEntity, combo: int = 0) -> None:

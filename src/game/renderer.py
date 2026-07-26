@@ -22,7 +22,7 @@ from src.config_loader import AppConfig
 from src.game.effects import EffectsSystem
 from src.game.entities import FallingEntity
 from src.game.fonts import load_game_font
-from src.game.game_state import GamePhase, GameStateMachine
+from src.game.game_state import PAUSE_MENU_ITEMS, GamePhase, GameStateMachine
 from src.persistence.db import SessionRecord
 from src.tools.generate_sprites import expected_files
 
@@ -65,6 +65,9 @@ class Renderer:
         self._camera_frame_id = -1
         self.leaderboard_rows: List[SessionRecord] = []
         self.show_debug = config.display.show_debug_overlay
+        # Overwritten by main when no camera ever opened — there is nothing to
+        # reconnect to in that case, so the banner points at the fix instead.
+        self.camera_banner_text = "CAMERA DISCONNECTED — reconnecting…"
         self.debug_mask: Optional[np.ndarray] = None
         self.debug_lines: List[str] = []
         # Pre-allocated alpha surfaces reused every frame
@@ -215,7 +218,7 @@ class Renderer:
             screen.blit(flash, (0, 0))
 
         phase = state.phase
-        if phase in (GamePhase.PLAYING, GamePhase.ROUND_TRANSITION, GamePhase.COUNTDOWN):
+        if phase in (GamePhase.PLAYING, GamePhase.ROUND_TRANSITION, GamePhase.COUNTDOWN, GamePhase.PAUSED):
             self._draw_hud(state, tip_pos)
         if phase is GamePhase.IDLE_ATTRACT:
             self._draw_idle(state.menu_cursor, dt)
@@ -225,13 +228,15 @@ class Renderer:
             self._draw_countdown(state)
         elif phase is GamePhase.ROUND_TRANSITION:
             self._draw_round_transition(state)
+        elif phase is GamePhase.PAUSED:
+            self._draw_pause(state)
         elif phase is GamePhase.GAME_OVER:
             self._draw_game_over(state)
         elif phase is GamePhase.SCORE_SUBMIT:
             self._draw_score_submit(state, name_buffer)
 
         if camera_stale:
-            self._banner_top("CAMERA DISCONNECTED — reconnecting…", HEART_RED)
+            self._banner_top(self.camera_banner_text, HEART_RED)
         if self.show_debug:
             self._draw_debug()
 
@@ -542,6 +547,25 @@ class Renderer:
 
         sub = self._font_hud.render(f"Next target: {state.current_round_target()} pts", True, (200, 200, 200))
         self._screen.blit(sub, (self._w // 2 - sub.get_width() // 2, by + banner.get_height() + 16))
+
+    def _draw_pause(self, state: GameStateMachine) -> None:
+        self._dim(180)
+        self._center_text_shadow(self._font_banner, "PAUSED", self._h // 2 - 170, (255, 220, 80))
+
+        options = PAUSE_MENU_ITEMS
+        # Sized so the last option still clears the key hint below.
+        base_y = self._h // 2 - 60
+        for i, label in enumerate(options):
+            selected = (i == state.pause_cursor)
+            color = WHITE if selected else (120, 120, 135)
+            text = f">  {label}  <" if selected else label
+            self._center_text(self._font_hud, text, base_y + i * 58, color)
+
+        self._center_text(
+            self._font_board,
+            "UP / DOWN  select        ENTER  confirm        ESC  resume",
+            self._h // 2 + 120, (140, 140, 155),
+        )
 
     def _draw_game_over(self, state: GameStateMachine) -> None:
         self._dim(175)

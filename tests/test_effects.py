@@ -77,3 +77,16 @@ def test_particle_cap_enforced():
     for _ in range(20):
         fx.spawn_fruit_slice(make_entity())
     assert len(fx.particles) <= 50
+
+
+def test_clear_drops_every_in_flight_effect():
+    fx, _ = make_effects()
+    fx.spawn_fruit_slice(make_entity(), combo=3)
+    fx.spawn_bad_hit(make_entity("bomb", EntityType.BAD))
+    assert fx.halves and fx.particles and fx.popups
+
+    fx.clear()
+
+    assert fx.halves == [] and fx.particles == [] and fx.popups == []
+    assert fx.shake_offset() == (0, 0)
+    assert fx.red_flash_alpha() == 0

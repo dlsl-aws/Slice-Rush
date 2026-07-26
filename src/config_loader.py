@@ -293,8 +293,12 @@ def load_config(path: str) -> AppConfig:
         raise ConfigError(f"config.yaml: 'detection_mode' must be 'hsv' or 'hand', got {detection_mode!r}")
 
     # --- HSV detection (fail fast when mode is hsv) ---
+    # Parsed whenever the section is present, not only when HSV is the active
+    # mode. A config carries the settings for BOTH modes, and dropping the
+    # inactive one used to mean the settings screen rebuilt it from a default
+    # preset on the next mode switch — silently overwriting a calibration.
     detection: Optional[DetectionConfig] = None
-    if detection_mode == "hsv":
+    if detection_mode == "hsv" or raw.get("detection"):
         det = _require_section(raw, "detection")
         raw_markers = _require(det, "markers", "detection")
         if not raw_markers:
@@ -326,8 +330,10 @@ def load_config(path: str) -> AppConfig:
         )
 
     # --- hand detection (defaults allowed when mode is hand) ---
+    # Same rule as above: keep it whenever the section exists, so switching
+    # modes in-game never loses the other mode's settings.
     hand_detection: Optional[HandDetectionConfig] = None
-    if detection_mode == "hand":
+    if detection_mode == "hand" or raw.get("hand_detection"):
         hand_detection = _optional_dataclass(
             HandDetectionConfig, raw.get("hand_detection"), "hand_detection"
         )

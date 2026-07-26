@@ -79,6 +79,15 @@ class EffectsSystem:
     def set_screen_height(self, height: int) -> None:
         self._screen_height = height
 
+    def clear(self) -> None:
+        """Drop every in-flight effect. Called when a run is restarted so the
+        previous run's halves, juice and shake don't bleed into the new one."""
+        self.halves.clear()
+        self.particles.clear()
+        self.popups.clear()
+        self._shake_time_left = 0.0
+        self._red_flash_time_left = 0.0
+
     # ------------------------------------------------------------------ spawns
 
     def spawn_fruit_slice(self, entity: FallingEntity, combo: int = 0) -> None:
@@ -103,8 +112,10 @@ class EffectsSystem:
         self._enforce_caps()
 
     def spawn_heart_restore(self, x: float, y: float) -> None:
+        # Spelled out, not "♥": the bundled Bangers face has no heart glyph and
+        # renders it as an empty box.
         pos = np.array([x, y], dtype=np.float32)
-        self._popup("+1 ♥", pos, (255, 80, 80))
+        self._popup("+1 LIFE", pos, (255, 80, 80))
 
     def spawn_bad_hit(self, entity: FallingEntity) -> None:
         n = self._config.particles_per_slice
@@ -114,7 +125,7 @@ class EffectsSystem:
             self.trigger_screen_shake()
         else:
             self._burst(entity.position, n, [ROCK_CHIP_COLOR])
-        self._popup("-1 ♥", entity.position, (230, 60, 60))
+        self._popup("-1 LIFE", entity.position, (230, 60, 60))
         self._red_flash_time_left = RED_FLASH_DURATION_S
         self._enforce_caps()
 

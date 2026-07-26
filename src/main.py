@@ -2,7 +2,9 @@
 no detection or game-rule logic itself.
 
 Run: python -m src.main
-Volunteer keys: SPACE start · R abort to idle · F1 debug overlay · ESC quit.
+Volunteer keys: SPACE start · ESC pause/resume (in-game) · R abort to idle ·
+F1 debug overlay. The game only exits via EXIT on the main menu (or closing
+the window) — ESC never quits.
 """
 from __future__ import annotations
 
@@ -21,17 +23,25 @@ import cv2
 import numpy as np
 import pygame
 
+from src.assets_bootstrap import BootstrapReport, ensure_config_file, plan as plan_bootstrap
 from src.config_loader import (
     AppConfig, DetectionConfig, HandDetectionConfig, MarkerConfig, MorphologyConfig,
     load_config, save_config,
 )
 from src.game.audio import AudioPlayer
+from src.game.camera_test import run_camera_test
 from src.game.difficulty import spawn_interval
 from src.game.effects import EffectsSystem
 from src.game.entities import EntitySpawner, EntityType, FallingEntity
-from src.game.game_state import GamePhase, GameStateMachine
+from src.game.fonts import load_game_font
+from src.game.game_state import (
+    PAUSABLE_PHASES, PAUSE_MENU_ITEMS, PAUSE_RESTART, PAUSE_RESUME,
+    GamePhase, GameStateMachine,
+)
+from src.game.loading_screen import LoadingScreen
 from src.game.renderer import Renderer
 from src.game.slice_logic import SliceTrail, resolve_slices
+from src.paths import chdir_to_app_root
 from src.persistence.leaderboard import Leaderboard
 from src.vision.capture import CameraCapture
 from src.vision.detection import ColorBlobDetector, HandDetector
@@ -41,11 +51,16 @@ log = logging.getLogger("slice_rush")
 
 ATTRACT_SPAWN_INTERVAL_S = 1.5
 CAMERA_STALE_AFTER_S = 1.0
+MUTED_GREY = (150, 150, 160)
 
-_SETTINGS_ITEMS = ["Camera Index", "Detection Mode", "Color Preset", "Window Mode",
+# Shown over the attract screen when no camera has ever opened, in place of the
+# renderer's default "reconnecting" banner (there is nothing to reconnect to).
+NO_CAMERA_BANNER = "NO CAMERA — OPEN SETTINGS > TEST CAMERA"
+
+_SETTINGS_ITEMS = ["Camera Index", "Test Camera", "Detection Mode", "Color Preset", "Window Mode",
                    "Fine-tune Calibration", "Player History", "Reset Leaderboard", "Back"]
-(_SETTINGS_CAMERA, _SETTINGS_MODE, _SETTINGS_PRESET, _SETTINGS_WINDOW,
- _SETTINGS_CALIBRATE, _SETTINGS_HISTORY, _SETTINGS_RESET, _SETTINGS_BACK) = range(8)
+(_SETTINGS_CAMERA, _SETTINGS_TEST_CAMERA, _SETTINGS_MODE, _SETTINGS_PRESET, _SETTINGS_WINDOW,
+ _SETTINGS_CALIBRATE, _SETTINGS_HISTORY, _SETTINGS_RESET, _SETTINGS_BACK) = range(9)
 
 # History overlay: how many rows are visible at once (drives scroll clamping)
 _HISTORY_VISIBLE_ROWS = 12
@@ -61,8 +76,13 @@ _COLOR_PRESETS = [
 ]
 
 
-def _probe_cameras() -> list:
-    """Blocking scan of indices 0-5 on dshow+msmf. Call once and cache."""
+def _probe_cameras(progress=None) -> list:
+    """Blocking scan of indices 0-5 on dshow+msmf. Call once and cache.
+
+    Takes tens of seconds on a machine with few cameras (every miss waits out
+    the driver), so it reports a 0..1 fraction through ``progress`` for the
+    loading screen's bar.
+    """
     results = []
     for idx in range(6):
         found, label = False, f"{idx}: not found"
@@ -84,7 +104,37 @@ def _probe_cameras() -> list:
                 found = True
                 break
         results.append((idx, found, label))
+        if progress is not None:
+            progress((idx + 1) / 6)
     return results
+
+
+def _first_available_camera(preferred_index: int = 0) -> tuple[int, str] | None:
+    """Scan indices 0-5 on dshow+msmf for the first camera that actually
+    delivers a frame. Returns ``(index, backend_name)`` or ``None``.
+
+    The configured index is tried first so a working camera is used as-is; only
+    when it fails do we fall through to the other indices. Booth/build machines
+    routinely enumerate the USB camera at a different index than the dev box,
+    so the shipped ``device_index`` cannot be trusted blindly.
+    """
+    order = [preferred_index] + [i for i in range(6) if i != preferred_index]
+    for idx in order:
+        for bname, flag in (("dshow", cv2.CAP_DSHOW), ("msmf", cv2.CAP_MSMF)):
+            cap = cv2.VideoCapture(idx, flag)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            frame = None
+            for _ in range(15):
+                ok, f = cap.read()
+                if ok and f is not None:
+                    frame = f
+                    break
+            cap.release()
+            if frame is not None:
+                return idx, bname
+    return None
 
 
 def _draw_settings_screen(
@@ -131,6 +181,8 @@ def _draw_settings_screen(
             avail = next((ok for ix, ok, lb in cam_probe_cache if ix == cam_index), None)
             col = (80, 220, 80) if avail else (220, 80, 80) if avail is False else VAL
             v = renderer._font_hud.render(f"< {cam_label} >", True, col)
+        elif i == _SETTINGS_TEST_CAMERA:
+            v = renderer._font_hud.render("ENTER to preview", True, DIM)
         elif i == _SETTINGS_MODE:
             v = renderer._font_hud.render(f"< {detect_mode.upper()} >", True, VAL)
         elif i == _SETTINGS_PRESET:
@@ -264,30 +316,41 @@ def _draw_confirm_reset_screen(
     screen.blit(hint, (sw // 2 - hint.get_width() // 2, sh - 44))
 
 
-def _camera_error_screen(screen: pygame.Surface, device_index: int) -> None:
-    """Wait on a readable error screen (ESC/close quits) — the volunteer
-    needs time to read it; never start the game loop on a dead capture."""
-    font = pygame.font.Font(None, 44)
-    small = pygame.font.Font(None, 32)
+def _camera_notice_screen(screen: pygame.Surface, device_index: int) -> bool:
+    """Tell the player no camera was found, then let them into the game anyway.
+
+    A dead camera is no longer fatal: the menu, leaderboard and settings all
+    work without one, and Settings ▸ Test Camera is how they fix the index. So
+    this screen informs and continues — the only way out of the game is the
+    main menu's EXIT item. Returns False only if the window was closed.
+    """
+    font = load_game_font(48)
+    small = load_game_font(30)
     lines = [
-        (font, f"Camera {device_index} failed to open."),
-        (small, "Check the USB cable, close apps using the camera (Teams/Zoom),"),
-        (small, "then run:  python -m src.tools.list_cameras"),
-        (small, "and set camera.device_index in config/config.yaml."),
-        (small, ""),
-        (small, "Press ESC to exit."),
+        (font, f"No working camera found (tried index {device_index}).", (255, 190, 80)),
+        (small, "", MUTED_GREY),
+        (small, "Slice Rush needs a webcam to track your hand.", (225, 225, 235)),
+        (small, "Check the USB cable and close anything else using the camera", MUTED_GREY),
+        (small, "(Teams, Zoom, the Windows Camera app), then pick the right index in:", MUTED_GREY),
+        (small, "SETTINGS  >  TEST CAMERA", (255, 210, 80)),
+        (small, "", MUTED_GREY),
+        (small, "Press ENTER to continue to the menu.", (200, 200, 212)),
     ]
     clock = pygame.time.Clock()
     while True:
         for event in pygame.event.get():
-            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
-                return
+            if event.type == pygame.QUIT:
+                return False
+            if event.type == pygame.KEYDOWN and event.key in (
+                pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE,
+            ):
+                return True
         screen.fill((18, 18, 24))
-        y = screen.get_height() // 2 - 120
-        for f, text in lines:
-            surf = f.render(text, True, (255, 255, 255))
+        y = screen.get_height() // 2 - 150
+        for f, text, color in lines:
+            surf = f.render(text, True, color)
             screen.blit(surf, (screen.get_width() // 2 - surf.get_width() // 2, y))
-            y += 48
+            y += f.get_height() + 8
         pygame.display.flip()
         clock.tick(30)
 
@@ -337,25 +400,76 @@ def run(config: AppConfig) -> None:
     except Exception:  # purely cosmetic — never fail startup over this
         pass
 
-    # Splash while the camera opens (DirectShow can take a few seconds).
     sw, sh = screen.get_size()
-    screen.fill((18, 18, 24))
-    splash_font = pygame.font.Font(None, 96)
-    small_font = pygame.font.Font(None, 40)
-    title = splash_font.render("SLICE RUSH", True, (255, 220, 80))
-    status = small_font.render("Starting camera…", True, (200, 200, 200))
-    screen.blit(title, (sw // 2 - title.get_width() // 2, sh // 2 - 100))
-    screen.blit(status, (sw // 2 - status.get_width() // 2, sh // 2 + 20))
-    pygame.display.flip()
+    config_path = sys.argv[1] if len(sys.argv) > 1 else "config/config.yaml"
+
+    # ---------------------------------------------------------------- loading
+    # One animated screen owns the whole of startup: generating any assets this
+    # install is missing, then opening the camera (DirectShow can take several
+    # seconds). It keeps rendering throughout, so the window is never a frozen
+    # rectangle and the player gets gameplay tips instead of a blank wait.
+    loading = LoadingScreen(screen, size)
+    report = BootstrapReport()
+    steps = plan_bootstrap(config, report)
+    if steps:
+        log.info("first-run asset provisioning: %d step(s)", len(steps))
+        loading.set_note("Setting up the game's assets — this only happens once.")
+        if not loading.run_steps(steps):
+            pygame.quit()
+            return
+    loading.set_note(None)
+    loading.set_progress(None)
 
     leaderboard = Leaderboard(config.persistence.db_path)
     audio = AudioPlayer(config.audio, config.assets.sounds_dir)
 
     capture = CameraCapture(config.camera)
-    if not capture.open():
-        _camera_error_screen(screen, config.camera.device_index)
+    camera_ok = loading.run_in_thread("Starting camera…", capture.open)
+    if not camera_ok:
+        # The shipped device_index/backend didn't open. Scan every index and
+        # backend for a camera that actually streams — the machine this was
+        # installed on may enumerate it differently than the one it was built
+        # on. Only when nothing is found do we fall through to the notice.
+        log.warning(
+            "camera %d (%s) failed to open — scanning all indexes for a working camera",
+            config.camera.device_index, config.camera.backend,
+        )
+        found = loading.run_in_thread(
+            "Searching for a camera…",
+            lambda: _first_available_camera(config.camera.device_index),
+        )
+        if found is not None:
+            idx, bname = found
+            log.info("using discovered camera at index %d (%s)", idx, bname)
+            config.camera.device_index = idx
+            config.camera.backend = bname
+            capture = CameraCapture(config.camera)
+            camera_ok = loading.run_in_thread(f"Opening camera {idx}…", capture.open)
+            if camera_ok:
+                # Persist so the next launch opens this camera directly.
+                try:
+                    save_config(config_path, {"camera": {"device_index": idx, "backend": bname}})
+                except Exception as exc:  # never fail startup over a config write
+                    log.warning("could not persist discovered camera settings (%s)", exc)
+
+    if loading.closed:
+        capture.release()
         pygame.quit()
         return
+    if report.did_work:
+        # Give the player a beat to read the tip rather than strobing the
+        # screen when provisioning finished quickly.
+        loading.set_status("Ready!")
+        loading.set_progress(1.0)
+        loading.hold(1.0)
+
+    if not camera_ok:
+        # Not fatal any more: menu, leaderboard and settings all work without a
+        # camera, and Settings ▸ Test Camera is how the player fixes the index.
+        if not _camera_notice_screen(screen, config.camera.device_index):
+            capture.release()
+            pygame.quit()
+            return
 
     dt_camera = 1.0 / config.camera.target_fps
     if config.detection_mode == "hand":
@@ -372,13 +486,16 @@ def run(config: AppConfig) -> None:
     state = GameStateMachine(config.game)
     renderer = Renderer(config, screen)
     renderer.leaderboard_rows = leaderboard.get_top(config.persistence.leaderboard_top_n)
+    if not camera_ok:
+        renderer.camera_banner_text = NO_CAMERA_BANNER
 
     # Settings screen state
-    config_path = sys.argv[1] if len(sys.argv) > 1 else "config/config.yaml"
     settings_cursor: int = 0
     settings_cam_index: int = config.camera.device_index
     settings_detect_mode: str = config.detection_mode
     settings_preset_idx: int = 0
+    # Only a deliberate Color Preset change may overwrite calibrated HSV bounds.
+    settings_preset_touched: bool = False
     settings_fullscreen: bool = config.display.fullscreen
     cam_probe_cache: list = []
     cam_probe_done: bool = False
@@ -396,7 +513,8 @@ def run(config: AppConfig) -> None:
             config.camera.device_index = settings_cam_index
             updates["camera"] = {"device_index": settings_cam_index}
             capture.release()
-            if not capture.open():
+            # Opening a camera blocks for seconds on DirectShow — animate.
+            if not loading.run_in_thread(f"Switching to camera {settings_cam_index}…", capture.open):
                 log.warning("camera %d failed to open — reverting to previous index", settings_cam_index)
                 config.camera.device_index = settings_cam_index  # already set; user must fix via settings
 
@@ -422,12 +540,16 @@ def run(config: AppConfig) -> None:
                         close_kernel=7, close_iterations=2,
                     ),
                 )
-            # Apply preset if it differs from current marker bounds
-            _, lower, upper = _COLOR_PRESETS[settings_preset_idx]
-            tip = next((m for m in config.detection.markers if m.name == "tip"), None)
-            if tip is not None and (list(tip.hsv_lower) != lower or list(tip.hsv_upper) != upper):
-                tip.hsv_lower = tuple(lower)
-                tip.hsv_upper = tuple(upper)
+            # Apply a preset ONLY when the player actually moved the Color
+            # Preset row. Doing it unconditionally overwrote HSV bounds set by
+            # the calibration tool every time Settings was closed in HSV mode,
+            # since the row always sits on some preset.
+            if settings_preset_touched:
+                _, lower, upper = _COLOR_PRESETS[settings_preset_idx]
+                tip = next((m for m in config.detection.markers if m.name == "tip"), None)
+                if tip is not None:
+                    tip.hsv_lower = tuple(lower)
+                    tip.hsv_upper = tuple(upper)
             updates.setdefault("detection", {})["markers"] = [
                 {"name": m.name, "hsv_lower": list(m.hsv_lower), "hsv_upper": list(m.hsv_upper),
                  "min_area_px": m.min_area_px, "max_area_px": m.max_area_px}
@@ -439,7 +561,16 @@ def run(config: AppConfig) -> None:
         else:
             if config.hand_detection is None:
                 config.hand_detection = HandDetectionConfig()
-            detector = HandDetector(config.hand_detection)
+            # Switching into hand mode is the one path that can need the ~8 MB
+            # model at runtime — startup only provisions it when the game was
+            # already in hand mode. Fetch it behind the loading screen rather
+            # than letting HandDetector block on a silent download.
+            model_steps = plan_bootstrap(config, BootstrapReport())
+            if model_steps:
+                loading.run_steps(model_steps)
+            detector = loading.run_in_thread(
+                "Starting hand tracking…", lambda: HandDetector(config.hand_detection)
+            )
             trackers = {"tip": MarkerTracker(config.tracking.kalman, dt_camera)}
 
         if settings_fullscreen != config.display.fullscreen:
@@ -454,6 +585,7 @@ def run(config: AppConfig) -> None:
             else:
                 screen = pygame.display.set_mode((config.display.window_width, config.display.window_height))
             renderer._display = screen
+            loading.set_display(screen)
             sw, sh = screen.get_size()
 
         if updates:
@@ -461,7 +593,7 @@ def run(config: AppConfig) -> None:
             log.info("settings saved: %s", list(updates.keys()))
 
     log.info(
-        "game running — %s window is up (attract screen). SPACE starts, ESC quits, F1 debug.",
+        "game running — %s window is up (attract screen). SPACE starts, ESC pauses, F1 debug.",
         "fullscreen" if config.display.fullscreen else "windowed",
     )
     clock = pygame.time.Clock()
@@ -519,24 +651,31 @@ def run(config: AppConfig) -> None:
                             last_countdown_int = -1
                         elif state.menu_cursor == 1:        # Settings
                             if not cam_probe_done:
-                                screen.fill((18, 18, 24))
-                                msg = renderer._font_hud.render(
-                                    "Scanning cameras… (this takes a few seconds)", True, (200, 200, 200)
+                                # Tens of seconds of blocking driver calls —
+                                # same loading screen as startup, so the wait
+                                # is animated and shows tips instead of a
+                                # frozen line of text.
+                                loading.set_note(
+                                    "Checking indexes 0-5 on both DirectShow and Media Foundation."
                                 )
-                                screen.blit(msg, (sw // 2 - msg.get_width() // 2, sh // 2))
-                                pygame.display.flip()
-                                cam_probe_cache[:] = _probe_cameras()
+                                loading.set_progress(0.0)
+                                cam_probe_cache[:] = loading.run_in_thread(
+                                    "Scanning for cameras…",
+                                    lambda: _probe_cameras(loading.set_progress),
+                                )
+                                loading.set_note(None)
+                                loading.set_progress(None)
                                 cam_probe_done = True
                             settings_cam_index = config.camera.device_index
                             settings_detect_mode = config.detection_mode
                             settings_fullscreen = config.display.fullscreen
                             settings_cursor = 0
                             settings_overlay = None
+                            settings_preset_touched = False
                             state.enter_settings()
                         elif state.menu_cursor == 2:        # Exit
                             running = False
-                    elif event.key == pygame.K_ESCAPE:
-                        running = False
+                    # ESC does nothing here: EXIT is the one way out of the game.
 
                 # ---- Settings: player-history overlay ----
                 elif state.phase is GamePhase.SETTINGS_MENU and settings_overlay == "history":
@@ -576,6 +715,7 @@ def run(config: AppConfig) -> None:
                             settings_detect_mode = "hand" if settings_detect_mode == "hsv" else "hsv"
                         elif settings_cursor == _SETTINGS_PRESET and settings_detect_mode == "hsv":
                             settings_preset_idx = (settings_preset_idx - 1) % len(_COLOR_PRESETS)
+                            settings_preset_touched = True
                         elif settings_cursor == _SETTINGS_WINDOW:
                             settings_fullscreen = not settings_fullscreen
                     elif event.key == pygame.K_RIGHT:
@@ -585,10 +725,37 @@ def run(config: AppConfig) -> None:
                             settings_detect_mode = "hand" if settings_detect_mode == "hsv" else "hsv"
                         elif settings_cursor == _SETTINGS_PRESET and settings_detect_mode == "hsv":
                             settings_preset_idx = (settings_preset_idx + 1) % len(_COLOR_PRESETS)
+                            settings_preset_touched = True
                         elif settings_cursor == _SETTINGS_WINDOW:
                             settings_fullscreen = not settings_fullscreen
                     elif event.key == pygame.K_RETURN:
-                        if settings_cursor == _SETTINGS_CALIBRATE:
+                        if settings_cursor == _SETTINGS_TEST_CAMERA:
+                            # Windows hands a device to one process at a time —
+                            # the game's own capture has to let go first.
+                            capture.release()
+                            result = run_camera_test(screen, size, config, settings_cam_index)
+                            if result.window_closed:
+                                running = False
+                            if result.chosen_index is not None:
+                                settings_cam_index = result.chosen_index
+                                config.camera.device_index = result.chosen_index
+                                save_config(config_path,
+                                            {"camera": {"device_index": result.chosen_index}})
+                                log.info("camera index set to %d via test screen", result.chosen_index)
+                                # The player just saw this index work; the cached
+                                # probe may still call it "not found".
+                                cam_probe_cache[:] = [
+                                    (ix, True, f"{ix}: selected") if ix == result.chosen_index
+                                    else (ix, ok, lb)
+                                    for ix, ok, lb in cam_probe_cache
+                                ]
+                            camera_ok = loading.run_in_thread(
+                                "Reopening camera…", capture.open
+                            )
+                            renderer.camera_banner_text = (
+                                "CAMERA DISCONNECTED — reconnecting…" if camera_ok else NO_CAMERA_BANNER
+                            )
+                        elif settings_cursor == _SETTINGS_CALIBRATE:
                             if getattr(sys, "frozen", False):
                                 # Frozen: sys.executable is SliceRush.exe; re-launch
                                 # it with --calibrate. cwd = exe dir so config/ resolves.
@@ -615,10 +782,53 @@ def run(config: AppConfig) -> None:
                         state.exit_settings_to_idle()
                         settings_cursor = 0
 
+                # ---- Pause menu ----
+                elif state.phase is GamePhase.PAUSED:
+                    if event.key == pygame.K_UP:
+                        state.pause_cursor = (state.pause_cursor - 1) % len(PAUSE_MENU_ITEMS)
+                    elif event.key == pygame.K_DOWN:
+                        state.pause_cursor = (state.pause_cursor + 1) % len(PAUSE_MENU_ITEMS)
+                    elif event.key == pygame.K_ESCAPE:
+                        state.resume()
+                        last_spawn_time = now
+                        last_tip_detection_time = now
+                    elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                        if state.pause_cursor == PAUSE_RESUME:
+                            state.resume()
+                            # Re-anchor the wall-clock timers so we don't burst-
+                            # spawn or trip the idle timeout for time spent paused.
+                            last_spawn_time = now
+                            last_tip_detection_time = now
+                        elif state.pause_cursor == PAUSE_RESTART:
+                            # Abandon this run and start a fresh one from round 1.
+                            # The abandoned score is never written, same as R.
+                            state.start_new_game()
+                            entities.clear()
+                            trail.clear()
+                            effects.clear()
+                            session_written = False
+                            name_buffer = ""
+                            last_spawn_time = now
+                            last_tip_detection_time = now
+                            last_countdown_int = -1
+                        else:                                # Quit to Menu
+                            state.abort_to_idle()
+                            entities.clear()
+                            trail.clear()
+
                 # ---- In-game ----
                 else:
                     if event.key == pygame.K_ESCAPE:
-                        running = False
+                        # ESC pauses an active run. In the terminal phases there
+                        # is nothing to pause, so it skips ahead to the menu —
+                        # banking the score first, exactly as the timeout would.
+                        if state.phase in PAUSABLE_PHASES:
+                            state.pause()
+                        elif state.phase is GamePhase.SCORE_SUBMIT:
+                            write_session(name_buffer)
+                        elif state.phase is GamePhase.GAME_OVER:
+                            state.phase = GamePhase.SCORE_SUBMIT
+                            state.submit_timer = config.game.timers.score_submit_timeout_seconds
                     elif event.key == pygame.K_r:
                         state.abort_to_idle()
                         entities.clear()
@@ -633,6 +843,12 @@ def run(config: AppConfig) -> None:
                 if config.persistence.name_entry and len(name_buffer) < config.persistence.name_max_chars:
                     if event.text.isprintable():
                         name_buffer += event.text
+
+        # The loading screen drains the event queue while it animates, so a
+        # window close during a mid-session load (camera scan, camera switch)
+        # lands on it rather than in the loop above.
+        if loading.closed:
+            running = False
 
         # ---------------------------------------------------------- camera + vision (camera clock)
         capture.maintain()
@@ -676,7 +892,10 @@ def run(config: AppConfig) -> None:
                                 effects.spawn_fruit_slice(e, state.combo)
                                 audio.play("slice")
                                 if heart_restored:
-                                    effects.spawn_heart_restore(e.x, e.y - 40)
+                                    # FallingEntity carries `position`, not x/y.
+                                    effects.spawn_heart_restore(
+                                        float(e.position[0]), float(e.position[1]) - 40
+                                    )
                             else:
                                 state.register_bad_hit()
                                 effects.spawn_bad_hit(e)
@@ -737,12 +956,15 @@ def run(config: AppConfig) -> None:
         elif state.phase is GamePhase.SETTINGS_MENU:
             pass  # no spawning during settings
 
-        spawner.update(entities, dt)
-        for e in entities:
-            if e.missed and state.phase in (GamePhase.PLAYING, GamePhase.ROUND_TRANSITION):
-                state.register_miss()
-        entities = [e for e in entities if not e.missed and not spawner.is_off_screen(e)]
-        effects.update(dt)
+        # Freeze the world while paused — entities keep their positions and
+        # effects hold, so resuming continues exactly where it stopped.
+        if state.phase is not GamePhase.PAUSED:
+            spawner.update(entities, dt)
+            for e in entities:
+                if e.missed and state.phase in (GamePhase.PLAYING, GamePhase.ROUND_TRANSITION):
+                    state.register_miss()
+            entities = [e for e in entities if not e.missed and not spawner.is_off_screen(e)]
+            effects.update(dt)
 
         # idle timeout: unattended COUNTDOWN/PLAYING with no tip detections
         if state.phase in (GamePhase.COUNTDOWN, GamePhase.PLAYING):
@@ -798,11 +1020,57 @@ def run(config: AppConfig) -> None:
     pygame.quit()
 
 
+def _setup_logging() -> None:
+    """Log to the console when there is one, and always to a file.
+
+    A ``--windowed`` build has no console at all (PyInstaller sets stdout and
+    stderr to None), so without the file handler a player on another machine
+    has nothing to send back when something goes wrong. Call after
+    :func:`chdir_to_app_root` so the path lands in the writable app root.
+    """
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    if sys.stderr is not None:
+        console = logging.StreamHandler()
+        console.setFormatter(fmt)
+        root.addHandler(console)
+
+    try:
+        os.makedirs("logs", exist_ok=True)
+        from logging.handlers import RotatingFileHandler
+
+        # Small and capped: this ships to other people's machines.
+        file_handler = RotatingFileHandler(
+            os.path.join("logs", "slice_rush.log"),
+            maxBytes=1_000_000, backupCount=2, encoding="utf-8",
+        )
+        file_handler.setFormatter(fmt)
+        root.addHandler(file_handler)
+    except OSError as exc:  # read-only dir, locked file — never block startup
+        log.warning("could not open the log file (%s) — console only", exc)
+
+
 def main() -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Pin the working directory to the app root so relative asset/config/data
+    # paths resolve identically from source and from a frozen .exe (regardless
+    # of where the exe was launched from).
+    chdir_to_app_root()
+    _setup_logging()
+    log.info("Slice Rush starting (frozen=%s, root=%s)", getattr(sys, "frozen", False), os.getcwd())
     config_path = sys.argv[1] if len(sys.argv) > 1 else "config/config.yaml"
+    # An install can arrive without config/ (folder not copied, antivirus, a
+    # partial unzip). Restore it from the exe bundle before parsing.
+    ensure_config_file(config_path)
     config = load_config(config_path)
-    run(config)
+    try:
+        run(config)
+    except Exception:
+        # A windowed build would otherwise die silently; make sure whatever
+        # killed it reaches the log file the player can send back.
+        log.exception("Slice Rush crashed")
+        raise
     return 0
 
 

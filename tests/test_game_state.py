@@ -1,5 +1,8 @@
 from src.config_loader import ComboConfig, GameConfig
-from src.game.game_state import GamePhase, GameStateMachine
+from src.game.game_state import (
+    PAUSE_MENU_ITEMS, PAUSE_QUIT, PAUSE_RESTART, PAUSE_RESUME,
+    GamePhase, GameStateMachine,
+)
 
 
 def make_state(**overrides):
@@ -124,6 +127,86 @@ def test_timer_pause_freezes_round_timer():
     sm.set_timer_paused(False)
     sm.tick(0.5)
     assert sm.round_timer < before
+
+
+def test_pause_freezes_all_timers_and_resume_restores_phase():
+    sm, cfg = make_state()
+    start_playing(sm, cfg)
+    before = sm.round_timer
+    sm.pause()
+    assert sm.phase is GamePhase.PAUSED
+    sm.tick(5.0)  # time passes while paused
+    assert sm.round_timer == before  # round timer frozen
+    sm.resume()
+    assert sm.phase is GamePhase.PLAYING
+    sm.tick(0.5)
+    assert sm.round_timer < before  # ticking again after resume
+
+
+def test_pause_resume_preserves_countdown_and_transition_phases():
+    sm, cfg = make_state()
+    sm.start_new_game()
+    assert sm.phase is GamePhase.COUNTDOWN
+    sm.pause()
+    assert sm.phase is GamePhase.PAUSED
+    sm.resume()
+    assert sm.phase is GamePhase.COUNTDOWN
+
+
+def test_pause_cursor_starts_on_resume_every_time():
+    """Reopening the pause menu must not leave the cursor on Restart/Quit from
+    last time — a blind ENTER would then throw the run away."""
+    sm, cfg = make_state()
+    start_playing(sm, cfg)
+    sm.pause()
+    sm.pause_cursor = PAUSE_QUIT
+    sm.resume()
+    sm.pause()
+    assert sm.pause_cursor == PAUSE_RESUME
+
+
+def test_restart_from_pause_resets_the_run_to_round_one():
+    sm, cfg = make_state()
+    start_playing(sm, cfg)
+    sm.register_fruit_hit(30)
+    sm.register_bad_hit()
+    sm.round_number = 4
+    sm.pause()
+
+    sm.start_new_game()          # what main does for PAUSE_RESTART
+
+    assert sm.phase is GamePhase.COUNTDOWN
+    assert sm.score == 0
+    assert sm.round_number == 1
+    assert sm.combo == 0
+    assert sm.max_combo == 0
+    assert sm.hearts == cfg.starting_hearts
+
+
+def test_pause_menu_labels_and_indices_agree():
+    assert PAUSE_MENU_ITEMS[PAUSE_RESUME] == "Resume"
+    assert PAUSE_MENU_ITEMS[PAUSE_RESTART] == "Restart"
+    assert PAUSE_MENU_ITEMS[PAUSE_QUIT] == "Quit to Menu"
+
+
+def test_pause_is_noop_outside_pausable_phases():
+    sm, cfg = make_state()
+    # IDLE_ATTRACT is not pausable
+    sm.pause()
+    assert sm.phase is GamePhase.IDLE_ATTRACT
+    # GAME_OVER is not pausable either
+    start_playing(sm, cfg)
+    sm.tick(cfg.timers.round_duration_seconds + 0.01)
+    assert sm.phase is GamePhase.GAME_OVER
+    sm.pause()
+    assert sm.phase is GamePhase.GAME_OVER
+
+
+def test_resume_is_noop_when_not_paused():
+    sm, cfg = make_state()
+    start_playing(sm, cfg)
+    sm.resume()  # nothing to resume
+    assert sm.phase is GamePhase.PLAYING
 
 
 def test_abort_to_idle():

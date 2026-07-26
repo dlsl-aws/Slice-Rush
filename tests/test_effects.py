@@ -77,3 +77,31 @@ def test_particle_cap_enforced():
     for _ in range(20):
         fx.spawn_fruit_slice(make_entity())
     assert len(fx.particles) <= 50
+
+
+def test_heart_restore_popup_is_placed_from_the_entity_position():
+    """Regression: main called effects.spawn_heart_restore(e.x, e.y - 40) and
+    crashed mid-game — FallingEntity exposes `position`, never `.x` / `.y`."""
+    fx, _ = make_effects()
+    entity = make_entity()
+    assert not hasattr(entity, "x") and not hasattr(entity, "y")
+
+    fx.spawn_heart_restore(float(entity.position[0]), float(entity.position[1]) - 40)
+
+    assert len(fx.popups) == 1
+    popup = fx.popups[0]
+    assert popup.position[0] == entity.position[0]
+    assert popup.position[1] == entity.position[1] - 40
+
+
+def test_clear_drops_every_in_flight_effect():
+    fx, _ = make_effects()
+    fx.spawn_fruit_slice(make_entity(), combo=3)
+    fx.spawn_bad_hit(make_entity("bomb", EntityType.BAD))
+    assert fx.halves and fx.particles and fx.popups
+
+    fx.clear()
+
+    assert fx.halves == [] and fx.particles == [] and fx.popups == []
+    assert fx.shake_offset() == (0, 0)
+    assert fx.red_flash_alpha() == 0

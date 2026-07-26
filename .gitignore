@@ -11,3 +11,10 @@ docs/
 build/
 dist/
 *.spec
+
+# Runtime logs (written next to the exe / in the app root)
+logs/
+
+# Hand-tracking model (~8 MB): downloaded on demand by src/assets_bootstrap.py
+# and bundled into builds by src/tools/prepare_assets.py — never source.
+assets/models/

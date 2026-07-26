@@ -1,7 +1,7 @@
 import pytest
 import yaml
 
-from src.config_loader import ConfigError, load_config
+from src.config_loader import ConfigError, load_config, save_config
 
 CONFIG_PATH = "config/config.yaml"
 
@@ -72,5 +72,66 @@ def test_hand_detection_mode_loads(tmp_path):
     p.write_text(yaml.safe_dump(raw), encoding="utf-8")
     cfg = load_config(str(p))
     assert cfg.detection_mode == "hand"
-    assert cfg.detection is None
     assert cfg.hand_detection is not None
+    # Previously this asserted `cfg.detection is None`. Dropping the inactive
+    # mode's settings is what let the settings screen overwrite calibrated HSV
+    # bounds with a default preset on the next mode switch, so both sections
+    # are now kept whenever they are present in the file.
+    assert cfg.detection is not None
+
+
+def _write_config(tmp_path, **overrides):
+    with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    raw.update(overrides)
+    path = tmp_path / "config.yaml"
+    with open(path, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(raw, fh, sort_keys=False)
+    return str(path)
+
+
+def test_both_detection_sections_survive_hand_mode(tmp_path):
+    """A config carries settings for BOTH modes. Dropping the inactive one made
+    the settings screen rebuild it from a default preset on the next mode
+    switch, silently destroying a calibration."""
+    cfg = load_config(_write_config(tmp_path, detection_mode="hand"))
+    assert cfg.detection_mode == "hand"
+    assert cfg.hand_detection is not None
+    assert cfg.detection is not None, "HSV settings must not be dropped in hand mode"
+    tip = next(m for m in cfg.detection.markers if m.name == "tip")
+    assert tuple(tip.hsv_lower) and tuple(tip.hsv_upper)
+
+
+def test_both_detection_sections_survive_hsv_mode(tmp_path):
+    cfg = load_config(_write_config(tmp_path, detection_mode="hsv"))
+    assert cfg.detection_mode == "hsv"
+    assert cfg.detection is not None
+    assert cfg.hand_detection is not None, "hand settings must not be dropped in HSV mode"
+    assert cfg.hand_detection.model_path.endswith("hand_landmarker.task")
+
+
+def test_hsv_values_round_trip_unchanged_through_a_mode_switch(tmp_path):
+    """Load in hand mode, save only the mode back, reload: the HSV bounds the
+    player calibrated must be byte-identical."""
+    path = _write_config(tmp_path, detection_mode="hand")
+    before = load_config(path)
+    original = [(tuple(m.hsv_lower), tuple(m.hsv_upper)) for m in before.detection.markers]
+
+    save_config(path, {"detection_mode": "hsv"})
+
+    after = load_config(path)
+    assert [(tuple(m.hsv_lower), tuple(m.hsv_upper)) for m in after.detection.markers] == original
+
+
+def test_missing_hand_section_still_defaults_in_hand_mode(tmp_path):
+    with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    raw["detection_mode"] = "hand"
+    raw.pop("hand_detection", None)
+    path = tmp_path / "config.yaml"
+    with open(path, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(raw, fh, sort_keys=False)
+
+    cfg = load_config(str(path))
+    assert cfg.hand_detection is not None
+    assert cfg.hand_detection.landmark_index == 8

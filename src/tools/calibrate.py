@@ -21,6 +21,7 @@ import numpy as np
 import yaml
 
 from src.config_loader import load_config
+from src.paths import chdir_to_app_root
 from src.vision.capture import CameraCapture
 from src.vision.detection import HandDetector
 
@@ -173,6 +174,9 @@ def _run_hand(config, capture) -> None:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    # Same as the game entry point: resolve config/assets relative to the app
+    # root so the frozen build's `SliceRush.exe --calibrate` finds config.yaml.
+    chdir_to_app_root()
     print(__doc__)
     config = load_config(CONFIG_PATH)
     capture = CameraCapture(config.camera)

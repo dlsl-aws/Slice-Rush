@@ -18,8 +18,18 @@ class GamePhase(Enum):
     COUNTDOWN = "countdown"
     PLAYING = "playing"
     ROUND_TRANSITION = "round_transition"
+    PAUSED = "paused"
     GAME_OVER = "game_over"
     SCORE_SUBMIT = "score_submit"
+
+
+# Phases where a player is mid-run and pausing makes sense.
+PAUSABLE_PHASES = (GamePhase.COUNTDOWN, GamePhase.PLAYING, GamePhase.ROUND_TRANSITION)
+
+# Pause menu, shared so the renderer's labels and main's cursor indices cannot
+# drift apart.
+PAUSE_MENU_ITEMS = ("Resume", "Restart", "Quit to Menu")
+PAUSE_RESUME, PAUSE_RESTART, PAUSE_QUIT = range(len(PAUSE_MENU_ITEMS))
 
 
 class GameStateMachine:
@@ -27,6 +37,8 @@ class GameStateMachine:
         self._config = config
         self.phase = GamePhase.IDLE_ATTRACT
         self.menu_cursor: int = 0  # 0=Start, 1=Settings, 2=Exit
+        self.pause_cursor: int = PAUSE_RESUME  # indexes PAUSE_MENU_ITEMS
+        self._prepause_phase = GamePhase.PLAYING  # phase to restore on resume
         self.score = 0
         self.hearts = config.starting_hearts
         self.round_number = 1
@@ -88,6 +100,19 @@ class GameStateMachine:
 
     def set_timer_paused(self, paused: bool) -> None:
         self._timer_paused = paused
+
+    def pause(self) -> None:
+        """Freeze an in-progress run. No-op outside a pausable phase so a stray
+        ESC during GAME_OVER/SCORE_SUBMIT never traps the player in a pause."""
+        if self.phase in PAUSABLE_PHASES:
+            self._prepause_phase = self.phase
+            self.pause_cursor = PAUSE_RESUME
+            self.phase = GamePhase.PAUSED
+
+    def resume(self) -> None:
+        """Return to the phase the game was in when it was paused."""
+        if self.phase is GamePhase.PAUSED:
+            self.phase = self._prepause_phase
 
     def current_round_target(self) -> int:
         return round_target(

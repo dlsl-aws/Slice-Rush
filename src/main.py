@@ -538,12 +538,16 @@ def run(config: AppConfig) -> None:
                         close_kernel=7, close_iterations=2,
                     ),
                 )
-            # Apply preset if it differs from current marker bounds
-            _, lower, upper = _COLOR_PRESETS[settings_preset_idx]
-            tip = next((m for m in config.detection.markers if m.name == "tip"), None)
-            if tip is not None and (list(tip.hsv_lower) != lower or list(tip.hsv_upper) != upper):
-                tip.hsv_lower = tuple(lower)
-                tip.hsv_upper = tuple(upper)
+            # Apply a preset ONLY when the player actually moved the Color
+            # Preset row. Doing it unconditionally overwrote HSV bounds set by
+            # the calibration tool every time Settings was closed in HSV mode,
+            # since the row always sits on some preset.
+            if settings_preset_touched:
+                _, lower, upper = _COLOR_PRESETS[settings_preset_idx]
+                tip = next((m for m in config.detection.markers if m.name == "tip"), None)
+                if tip is not None:
+                    tip.hsv_lower = tuple(lower)
+                    tip.hsv_upper = tuple(upper)
             updates.setdefault("detection", {})["markers"] = [
                 {"name": m.name, "hsv_lower": list(m.hsv_lower), "hsv_upper": list(m.hsv_upper),
                  "min_area_px": m.min_area_px, "max_area_px": m.max_area_px}
@@ -709,6 +713,7 @@ def run(config: AppConfig) -> None:
                             settings_detect_mode = "hand" if settings_detect_mode == "hsv" else "hsv"
                         elif settings_cursor == _SETTINGS_PRESET and settings_detect_mode == "hsv":
                             settings_preset_idx = (settings_preset_idx - 1) % len(_COLOR_PRESETS)
+                            settings_preset_touched = True
                         elif settings_cursor == _SETTINGS_WINDOW:
                             settings_fullscreen = not settings_fullscreen
                     elif event.key == pygame.K_RIGHT:

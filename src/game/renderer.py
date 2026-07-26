@@ -21,6 +21,7 @@ import pygame
 from src.config_loader import AppConfig
 from src.game.effects import EffectsSystem
 from src.game.entities import FallingEntity
+from src.game.fonts import load_game_font
 from src.game.game_state import GamePhase, GameStateMachine
 from src.persistence.db import SessionRecord
 from src.tools.generate_sprites import expected_files
@@ -82,15 +83,7 @@ class Renderer:
     # ------------------------------------------------------------------ assets
 
     def _load_font(self, size: int) -> pygame.font.Font:
-        fonts_dir = "assets/fonts"
-        if os.path.isdir(fonts_dir):
-            for f in sorted(os.listdir(fonts_dir)):
-                if f.lower().endswith(".ttf"):
-                    try:
-                        return pygame.font.Font(os.path.join(fonts_dir, f), size)
-                    except pygame.error:
-                        break
-        return pygame.font.Font(None, size)
+        return load_game_font(size)
 
     def _load_sprites(self) -> None:
         px = self._config.assets.entity_sprite_px
@@ -511,7 +504,7 @@ class Renderer:
                 self._outlined_text(self._font_menu, label, cx, y, (155, 155, 170), (0, 0, 0), 1)
 
         # ── Navigation hint ──────────────────────────────────────────────────
-        hint = self._font_board.render("↑ ↓  navigate    ENTER  select", True, (78, 78, 90))
+        hint = self._font_board.render("UP / DOWN  navigate    ENTER  select", True, (78, 78, 90))
         self._screen.blit(hint, (self._w // 2 - hint.get_width() // 2, HINT_Y))
 
     def _draw_countdown(self, state: GameStateMachine) -> None:

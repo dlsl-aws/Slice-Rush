@@ -14,7 +14,7 @@ camera:
   mirror: true
   reconnect_after_failures: 30
   reconnect_cooldown_seconds: 3.0
-detection_mode: hand
+detection_mode: hsv
 hand_detection:
   landmark_index: 8
   min_detection_confidence: 0.7
